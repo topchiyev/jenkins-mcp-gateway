@@ -1,0 +1,84 @@
+# Jenkins MCP Gateway
+
+[![Version](https://img.shields.io/badge/version-v1.0.0-blue)](CHANGELOG.md)
+
+Connect ChatGPT, Claude, Pi, or another compatible MCP client to Jenkins without pasting a Jenkins password or API token into the client. The gateway adds OAuth to the Jenkins MCP Server plugin and provides tools for managing individual jobs.
+
+Users sign in through Jenkins and approve access in their browser. The gateway calls Jenkins with a dedicated API token for that user. Jenkins still decides what the user can do.
+
+> **Approval scope:** The gateway asks for separate approval before executing its own job changes. It does **not** intercept changes made by upstream plugin tools. A client with access to those tools may be able to start builds or change jobs without another prompt. Use a least-privilege Jenkins account.
+
+## Install
+
+You need a Jenkins instance with the MCP Server plugin and an existing HTTPS reverse proxy. The supplied installer targets nginx and systemd on the Jenkins host. See the [installation and upgrade guide](docs/installation.md) for prerequisites, verification, backups, and rollback.
+
+## Connect a client
+
+Replace `jenkins.example.com` with your Jenkins hostname. Use the gateway URL, **not** the plugin's native MCP endpoint.
+
+| Setting | Value |
+| --- | --- |
+| Name | Jenkins MCP Gateway |
+| Server URL | `https://jenkins.example.com/mcp-oauth/mcp` |
+| Authentication | OAuth with dynamic client registration (DCR) |
+| Client ID and secret | Leave blank |
+
+In ChatGPT, add a custom MCP server. In Claude, add a custom connector. Use the settings above, sign in on your Jenkins site, and check the account and client name on the consent page before approving.
+
+For Pi with MCP support:
+
+```sh
+pi mcp add jenkins --url https://jenkins.example.com/mcp-oauth/mcp --oauth-client-registration dcr
+pi mcp login jenkins
+pi mcp list
+```
+
+Listing tools checks discovery without running a job. Desktop clients must support Streamable HTTP, DCR, S256 PKCE, and an allowed loopback callback. See [callback requirements](docs/installation.md#oauth-callbacks) if registration fails.
+
+## Manage jobs
+
+| Task | Gateway tools |
+| --- | --- |
+| Create an empty or configured Freestyle job | `createFreestyleJob` |
+| Enable or disable a job | `enableJob`, `disableJob` |
+| Read or replace native job XML | `getJobConfig`, `setJobConfig` |
+| Rename, move, or delete one job | `renameJob`, `moveJob`, `deleteJob` |
+
+For example, ask your client to create an empty Freestyle job named `team/sample`. The folder must already exist. Review the exact path in the browser, then return to the client to finish. Approval alone does not create the job.
+
+Full configuration access currently requires **Jenkins 2.580.2** because the gateway verifies edit permission against that version's configuration form. XML may contain credentials and executable steps. Read the [job management guide](docs/job-management.md) before transferring configurations or deleting jobs.
+
+## Access and revocation
+
+Access tokens last one hour. Refresh tokens rotate on use, and the grant expires seven days after consent. Reconnect after expiry. To disconnect early, revoke the grant in your client if supported, or revoke its dedicated API token under **Jenkins → your account → Security**. The token name starts with `ChatGPT MCP` even for other clients. Revoking the Jenkins token stops upstream access; it does not itself revoke the OAuth grant.
+
+## Development
+
+From the repository root, using Python 3.12:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q tests
+bash -n install.sh && bash -n rollback.sh
+```
+
+The tests use synthetic credentials, real OAuth flows, and simulated Jenkins responses. They do not require a live Jenkins instance or prove that interactive sign-in works in a particular client.
+
+## OpenSpec workflow
+
+Jenkins MCP Gateway uses [OpenSpec](https://github.com/Fission-AI/OpenSpec) for spec-driven development. For behavior changes, start with the [current specifications](openspec/specs/), then record the proposal, design, requirements, and implementation tasks in [a change directory](openspec/changes/). Validate the change before review.
+
+With the OpenSpec CLI installed, run these commands from the repository root:
+
+```sh
+openspec list
+openspec validate --all --strict
+```
+
+The project tracks specifications and change records, not local agent tooling. Install skills from their sources if you use an agent:
+
+- [Official OpenSpec skills](https://github.com/Fission-AI/OpenSpec/tree/main/skills) — propose, apply, and archive changes.
+- [OpenSpec Dashboard skill](https://github.com/topchiyev/openspec-dashboard-skill) — generate a local dashboard of specifications, changes, and task progress.
+
+Neither OpenSpec nor the skills are needed to run the gateway. See the [contributor guidelines](AGENTS.md) for the full verification checklist.

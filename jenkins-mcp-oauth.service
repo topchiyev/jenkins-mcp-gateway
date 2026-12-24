@@ -1,0 +1,29 @@
+[Unit]
+Description=Jenkins MCP Gateway
+After=network.target jenkins.service
+Wants=jenkins.service
+
+[Service]
+Type=simple
+User=jenkins-mcp-oauth
+Group=jenkins-mcp-oauth
+WorkingDirectory=/opt/jenkins-mcp-oauth
+EnvironmentFile=/etc/jenkins-mcp-oauth/gateway.env
+StateDirectory=jenkins-mcp-oauth
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/opt/jenkins-mcp-oauth/.venv/bin/python -c "from gateway import create_app; create_app()"
+ExecStart=/opt/jenkins-mcp-oauth/.venv/bin/gunicorn --bind 127.0.0.1:8766 --workers 2 --worker-class gthread --threads 16 --timeout 330 --error-logfile - gateway:create_app()
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/jenkins-mcp-oauth
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

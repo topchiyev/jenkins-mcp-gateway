@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Approve Jenkins job action</title>
+<h1>Jenkins job approval</h1>
+{% if status %}
+<p>Action {{ status }}. Return to the MCP client. Approval alone does not change the job.</p>
+{% else %}
+<p>Signed in as <strong>{{ username }}</strong>.</p>
+<dl>
+  <dt>Requested operation</dt><dd>{{ action.tool }}</dd>
+  <dt>Exact job path</dt><dd><code>{{ action.job }}</code></dd>
+  {% if action.destination %}<dt>Destination</dt><dd><code>{{ action.destination }}</code></dd>{% endif %}
+</dl>
+{% if action.destination %}
+<p>References to the old job path may break. The gateway does not update them.</p>
+{% endif %}
+{% if action.tool == 'createFreestyleJob' %}
+<p>Create a new Freestyle job {% if action.review.mode == 'empty' %}with no build steps or triggers.{% else %}from uploaded XML.
+<strong>Build steps can execute commands and triggers can start builds automatically.</strong>
+Review the complete configuration with your client before approving. Values are not displayed here.{% endif %}</p>
+<dl>
+  <dt>Configuration sections</dt><dd>{{ action.review.sections | join(', ') or 'None of the standard sections' }}; {{ action.review.other_sections }} other section(s)</dd>
+  <dt>Initial configuration (SHA-256)</dt><dd><code>{{ action.review.sha256 }}</code> ({{ action.review.size }} bytes)</dd>
+</dl>
+{% elif action.review %}
+<p>This replaces the entire <code>config.xml</code>. Review the affected settings with your client. Values are not displayed here.</p>
+<dl>
+  <dt>Changed sections</dt><dd>{{ action.review.sections | join(', ') or 'None of the standard sections' }}; {{ action.review.other_sections }} other section(s){% if action.review.root_changed %}; document root metadata changed{% endif %}</dd>
+  <dt>Current revision (SHA-256)</dt><dd><code>{{ action.review.base }}</code></dd>
+  <dt>Approved replacement (SHA-256)</dt><dd><code>{{ action.review.replacement }}</code> ({{ action.review.size }} bytes)</dd>
+</dl>
+{% endif %}
+<form method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if action.tool == 'deleteJob' %}
+  <p><strong>Permanent deletion:</strong> Build history and artifacts may be lost. A configuration copy would not restore them.</p>
+  <p><label>Type the exact full job path to approve deletion:<br><input type="text" name="confirm_path" autocomplete="off"></label></p>
+  {% endif %}
+  <button name="decision" value="deny">Deny</button>
+  <button name="decision" value="approve">{{ 'Approve deletion' if action.tool == 'deleteJob' else 'Approve action' }}</button>
+</form>
+{% endif %}
+</html>

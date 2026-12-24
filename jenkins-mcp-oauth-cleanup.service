@@ -1,0 +1,20 @@
+[Unit]
+Description=Revoke expired Jenkins MCP OAuth grants
+After=jenkins.service jenkins-mcp-oauth.service
+
+[Service]
+Type=oneshot
+User=jenkins-mcp-oauth
+Group=jenkins-mcp-oauth
+WorkingDirectory=/opt/jenkins-mcp-oauth
+EnvironmentFile=/etc/jenkins-mcp-oauth/gateway.env
+StateDirectory=jenkins-mcp-oauth
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/jenkins-mcp-oauth/.venv/bin/flask --app gateway:create_app cleanup
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/jenkins-mcp-oauth
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
