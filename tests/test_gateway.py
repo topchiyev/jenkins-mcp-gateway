@@ -17,6 +17,8 @@ from models import Client, Code, Connection, Token, db, digest
 ORIGIN = "https://jenkins.example.com"
 RESOURCE = ORIGIN + "/mcp-oauth/mcp"
 CALLBACK = "https://chatgpt.com/connector/oauth/test-callback"
+HOSTED_CALLBACK = "https://client.example:8443/oauth/return?tenant=a"
+MAX_CALLBACK = HOSTED_CALLBACK.ljust(2048, "a")
 APPROVED_CALLBACKS = [
     CALLBACK,
     "https://chatgpt.com/connector_platform_oauth_redirect",
@@ -131,7 +133,9 @@ def authorize(client, registration, decision="allow", changes=None):
     assert response.status_code == 302, response.get_data(as_text=True)
     redirected = urlsplit(response.location)
     assert redirected[:3] == urlsplit(params["redirect_uri"])[:3]
-    query = parse_qs(redirected.query)
+    query = parse_qs(redirected.query, keep_blank_values=True)
+    for key, values in parse_qs(urlsplit(params["redirect_uri"]).query, keep_blank_values=True).items():
+        assert query[key] == values
     assert query["state"] == ["test-state"]
     return query
 
@@ -176,33 +180,36 @@ def test_discovery_and_anonymous_challenge(environment):
     assert upstream.created == []
 
 
-@pytest.mark.parametrize("uri", ["https://evil.example/cb", "http://chatgpt.com/connector/oauth/test", "https://chatgpt.com.evil.example/cb", "https://chatgpt.com/other", "https://chatgpt.com/connector/oauth/x#fragment", "https://user@chatgpt.com/connector/oauth/x"])
-def test_registration_rejects_other_callbacks(environment, uri):
-    _, client, _, _ = environment
-    response = call(client, "post", "/mcp-oauth/register", json={"redirect_uris": [uri]})
-    assert response.status_code == 400
-
-
-@pytest.mark.parametrize("host", ["claude.ai", "claude.com"])
-@pytest.mark.parametrize("template", [
-    "http://{host}/api/mcp/auth_callback",
-    "https://{host}.evil.example/api/mcp/auth_callback",
-    "https://sub.{host}/api/mcp/auth_callback",
-    "https://{host}:443/api/mcp/auth_callback",
-    "https://user@{host}/api/mcp/auth_callback",
-    "https://{host}/api/mcp/auth_callback/",
-    "https://{host}/api/mcp/auth_callback/other",
-    "https://{host}/other",
-    "https://{host}/api/mcp/auth_callback?next=evil",
-    "https://{host}/api/mcp/auth_callback?",
-    "https://{host}/api/mcp/auth_callback#fragment",
-    "https://{host}/api/mcp/auth_callback#",
-])
-def test_registration_rejects_claude_callback_lookalikes(environment, host, template):
+@pytest.mark.parametrize("method", ["none", "client_secret_post", "client_secret_basic"])
+def test_registration_preserves_https_callbacks_at_limits(environment, method):
     app, client, _, _ = environment
-    response = call(client, "post", "/mcp-oauth/register", json={
-        "redirect_uris": ["https://" + host + "/api/mcp/auth_callback", template.format(host=host)],
-    })
+    callbacks = [
+        HOSTED_CALLBACK, "https://other.example", "https://chatgpt.com/other",
+        "https://sub.claude.ai:443/other?", "https://claude.com/api/mcp/auth_callback/",
+        "https://127.0.0.1:8765/callback", "https://[::1]:65535/return",
+        "https://client.example:1", "https://Other.example/%2f?x=%20", MAX_CALLBACK,
+    ]
+    registration = register(client, redirect_uris=callbacks, token_endpoint_auth_method=method)
+    assert registration["redirect_uris"] == callbacks
+    with app.app_context():
+        assert Client.query.one().redirect_uris == callbacks
+
+
+@pytest.mark.parametrize("callbacks", [
+    None, [], CALLBACK, [None], [""], [MAX_CALLBACK + "a"],
+    [f"https://client.example/{i}" for i in range(11)],
+] + [[HOSTED_CALLBACK, invalid] for invalid in [
+    123, {}, "//client.example/cb", "ftp://client.example/cb", "http://chatgpt.com/cb",
+    "https:///cb", "https://:443/cb", "https://user@client.example", "https://@client.example",
+    "https://[::1/cb", "https://[::1]extra/cb", "https://client.example:/cb",
+    "https://client.example:0", "https://client.example:65536", "https://client.example:+80",
+    "https://client.example:abc", CALLBACK + "#", CALLBACK + "#fragment",
+    " " + CALLBACK, "\n" + CALLBACK, CALLBACK + "\t", CALLBACK + "\x00", CALLBACK + "\x7f",
+    CALLBACK + " raw", CALLBACK + "\\path", CALLBACK + "%", CALLBACK + "?a=%GG",
+]])
+def test_registration_rejects_invalid_callbacks_atomically(environment, callbacks):
+    app, client, _, _ = environment
+    response = call(client, "post", "/mcp-oauth/register", json={"redirect_uris": callbacks})
     assert response.status_code == 400
     assert response.json["error"] == "invalid_redirect_uri"
     with app.app_context():
@@ -232,7 +239,7 @@ def test_register_public_loopback_callback(environment, callback):
     "http://127.0.0.1:65536/callback",
     "http://127.0.0.1:+8765/callback",
     "http://127.0.0.1:８７６５/callback",
-    "https://127.0.0.1:8765/callback",
+    "http://[::1]:000001/callback",
     "http://user@127.0.0.1:8765/callback",
     "http://127.0.0.1:8765/callback/",
     "http://127.0.0.1:8765/%63allback",
@@ -264,7 +271,7 @@ def test_registration_rejects_loopback_for_confidential_clients(environment, met
         assert Client.query.count() == 0
 
 
-@pytest.mark.parametrize("callback", APPROVED_CALLBACKS)
+@pytest.mark.parametrize("callback", APPROVED_CALLBACKS + [HOSTED_CALLBACK])
 @pytest.mark.parametrize("method", ["none", "client_secret_post", "client_secret_basic"])
 def test_successful_oauth_flow_and_secret_storage(environment, method, callback):
     app, client, upstream, _ = environment
@@ -381,25 +388,79 @@ def test_authorize_rejects_invalid_requests(environment, changes):
     assert upstream.created == []
 
 
-def test_bad_pkce_and_wrong_client_rejected(environment):
-    _, client, _, _ = environment
-    registration = register(client)
-    code = authorize(client, registration)["code"][0]
-    assert exchange(client, registration, code, "wrong" * 10).status_code == 400
-    other = register(client)
-    assert exchange(client, other, code).status_code == 400
-    assert exchange(client, registration, code).status_code == 200
-
-
-def test_denial_and_csrf(environment):
-    _, client, upstream, _ = environment
-    registration = register(client)
-    assert authorize(client, registration, decision="deny")["error"] == ["access_denied"]
-    params = dict(client_id=registration["client_id"], response_type="code", redirect_uri=CALLBACK,
-                  code_challenge=CHALLENGE, code_challenge_method="S256")
-    response = call(client, "post", "/mcp-oauth/authorize?" + urlencode(params), data={"csrf": "bad", "decision": "allow"})
+@pytest.mark.parametrize("changes", [
+    {"redirect_uri": HOSTED_CALLBACK.replace("8443", "8444")},
+    {"redirect_uri": HOSTED_CALLBACK.replace("return", "other")},
+    {"redirect_uri": HOSTED_CALLBACK.replace("tenant=a", "tenant=b")},
+    {"redirect_uri": HOSTED_CALLBACK.replace("tenant=a", "tenant=%61")},
+    {"code_challenge": None}, {"code_challenge_method": None}, {"code_challenge_method": "plain"},
+])
+def test_hosted_authorization_requires_exact_callback_and_s256(environment, changes):
+    app, client, upstream, _ = environment
+    registration = register(client, redirect_uris=[HOSTED_CALLBACK])
+    params = dict(client_id=registration["client_id"], response_type="code", redirect_uri=HOSTED_CALLBACK,
+                  code_challenge=CHALLENGE, code_challenge_method="S256", resource=RESOURCE)
+    params.update(changes)
+    query = urlencode({key: value for key, value in params.items() if value is not None})
+    response = call(client, "get", "/mcp-oauth/authorize?" + query)
     assert response.status_code == 400
+    assert not response.location
+    assert not upstream.created
+    with app.app_context():
+        assert Code.query.count() == Token.query.count() == 0
+
+
+def test_hosted_exchange_binds_selected_callback_client_resource_and_verifier(environment):
+    app, client, _, _ = environment
+    callbacks = [HOSTED_CALLBACK, "https://other.example"]
+    registration = register(client, redirect_uris=callbacks)
+    other = register(client, redirect_uris=callbacks)
+    code = authorize(client, registration)["code"][0]
+    data = dict(grant_type="authorization_code", client_id=registration["client_id"], code=code,
+                redirect_uri=HOSTED_CALLBACK, code_verifier=VERIFIER, resource=RESOURCE)
+    for change in [
+        {"redirect_uri": callbacks[1]}, {"client_id": other["client_id"]},
+        {"resource": RESOURCE + "/other"}, {"code_verifier": "wrong" * 10},
+    ]:
+        response = call(client, "post", "/mcp-oauth/token", data=data | change)
+        assert response.status_code == 400
+        assert not {"access_token", "refresh_token"}.intersection(response.json)
+        with app.app_context():
+            assert Token.query.count() == 0
+    assert exchange(client, registration, code).status_code == 200
+    replay = exchange(client, registration, code)
+    assert replay.status_code == 400
+    assert not {"access_token", "refresh_token"}.intersection(replay.json)
+    with app.app_context():
+        assert Token.query.count() == 1
+
+
+@pytest.mark.parametrize("metadata, expected_name", [
+    ({"client_name": "ChatGPT"}, "ChatGPT"), ({}, "Unnamed client"),
+])
+def test_hosted_consent_denial_and_csrf(environment, metadata, expected_name):
+    app, client, upstream, _ = environment
+    payload = dict(redirect_uris=["https://other.example", HOSTED_CALLBACK],
+                   token_endpoint_auth_method="none", **metadata)
+    registration = call(client, "post", "/mcp-oauth/register", json=payload)
+    assert registration.status_code == 201
+    params = dict(client_id=registration.json["client_id"], response_type="code", redirect_uri=HOSTED_CALLBACK,
+                  code_challenge=CHALLENGE, code_challenge_method="S256", resource=RESOURCE)
+    path = "/mcp-oauth/authorize?" + urlencode(params)
+    page = call(client, "get", path)
+    assert page.status_code == 200
+    text = " ".join(re.sub(r"<[^>]+>", " ", page.get_data(as_text=True)).split())
+    assert "Unverified client name" in text and expected_name in text
+    assert "Callback destination" in text and "https://client.example:8443" in text
+    assert "Only approve" in text and "Jenkins permissions" in text
+    response = call(client, "post", path, data={"csrf": "bad", "decision": "allow"})
+    assert response.status_code == 400
+    denied = authorize(client, registration.json, decision="deny", changes={"redirect_uri": HOSTED_CALLBACK})
+    assert denied["error"] == ["access_denied"]
+    assert not {"code", "access_token", "refresh_token"}.intersection(denied)
     assert upstream.created == []
+    with app.app_context():
+        assert Code.query.count() == Token.query.count() == 0
 
 
 def test_refresh_rotation_and_replay_revokes_family(environment):

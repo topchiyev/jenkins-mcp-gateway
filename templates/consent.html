@@ -4,7 +4,10 @@
 <style>body{font:16px system-ui;max-width:36rem;margin:5rem auto;padding:1rem;line-height:1.6}button{padding:.7rem 1rem;margin-right:1rem}small{color:#555}</style>
 <h1>Connect Jenkins</h1>
 <p>You are signed in to Jenkins as <strong>{{ username }}</strong>.</p>
-<p>Allow <strong>{{ client_name }}</strong> to access Jenkins tools with your Jenkins permissions? This may include reading logs, starting builds, and changing jobs where your account permits it.</p>
+<p>Callback destination: <strong style="overflow-wrap:anywhere">{{ destination }}</strong></p>
+<p>Unverified client name: <bdi>{{ client_name }}</bdi></p>
+<p><strong>Only approve if you trust this client and recognize the callback destination.</strong> Cancel unexpected requests.</p>
+<p>Approval lets this client use Jenkins tools with your Jenkins permissions. This may include reading logs, starting builds, and changing jobs where your account permits it.</p>
 <p>A separate API token will be created in your Jenkins account for this connection. Access expires after seven days. You can disconnect earlier by revoking that token in Jenkins → your account → Security.</p>
 <form method="post"><input type="hidden" name="csrf" value="{{ nonce }}">
 <button name="decision" value="allow">Allow Jenkins access</button><button name="decision" value="deny">Cancel</button></form>

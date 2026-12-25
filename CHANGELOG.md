@@ -2,6 +2,14 @@
 
 Jenkins MCP Gateway follows [Semantic Versioning](https://semver.org/). The [VERSION](VERSION) file identifies the gateway release, not the Jenkins controller or MCP plugin version.
 
+## 1.1.0
+
+### Changed
+
+- MCP clients can now register valid HTTPS callback URLs without a domain allowlist. Exact redirect URI matching and S256 PKCE remain required.
+- The consent page shows the callback destination and warns that the client name is unverified.
+- Approval and denial redirects preserve the original encoding of callback query parameters.
+
 ## 1.0.0
 
 Initial release of Jenkins MCP Gateway.

@@ -1,6 +1,6 @@
 # Jenkins MCP Gateway
 
-[![Version](https://img.shields.io/badge/version-v1.0.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.1.0-blue)](CHANGELOG.md)
 
 Connect ChatGPT, Claude, Pi, or another compatible MCP client to Jenkins without pasting a Jenkins password or API token into the client. The gateway adds OAuth to the Jenkins MCP Server plugin and provides tools for managing individual jobs.
 
@@ -33,7 +33,11 @@ pi mcp login jenkins
 pi mcp list
 ```
 
-Listing tools checks discovery without running a job. Desktop clients must support Streamable HTTP, DCR, S256 PKCE, and an allowed loopback callback. See [callback requirements](docs/installation.md#oauth-callbacks) if registration fails.
+Listing tools checks discovery without running a job. Clients using this flow need Streamable HTTP, DCR and S256 PKCE.
+
+Register an HTTPS callback such as `https://client.example:8443/oauth/return?tenant=a`. Only public clients may use HTTP, and only on `127.0.0.1` or `[::1]` with an explicit port and `/callback`. Use the exact registered URI for authorization and token exchange. For `invalid_redirect_uri`, check the [callback requirements](docs/installation.md#oauth-callbacks).
+
+**Before approving**, compare the displayed callback destination with the one you expect. Anyone can register a familiar client name. Approval grants access under your Jenkins permissions. Cancel unexpected requests.
 
 ## Manage jobs
 

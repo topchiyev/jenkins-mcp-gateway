@@ -8,7 +8,9 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+import idna
 import requests
+from authlib.common.urls import add_params_to_qs
 from authlib.integrations.flask_oauth2 import AuthorizationServer
 from authlib.oauth2.rfc6749 import InvalidGrantError, OAuth2Error
 from authlib.oauth2.rfc6749.grants import AuthorizationCodeGrant, RefreshTokenGrant
@@ -31,6 +33,39 @@ from models import Client, Code, ConfigTransfer, Connection, JobAction, McpSessi
 PREFIX = "/mcp-oauth"
 SCOPES = {"mcp", "offline_access"}
 LOOPBACK_CALLBACK = re.compile(r"http://(?:127\.0\.0\.1|\[::1\]):([0-9]{1,5})/callback")
+
+
+def valid_https_callback(uri):
+    # Check before urlsplit can strip controls or lose an empty fragment.
+    if re.search(r"[^A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]|%(?![0-9a-fA-F]{2})", uri):
+        return False
+    try:
+        parsed = urlsplit(uri)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        if not re.fullmatch(r"(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)(?::[0-9]+)?", parsed.netloc):
+            return False
+        if parsed.port == 0:  # urlsplit raises for out-of-range ports
+            return False
+        if not parsed.netloc.startswith("["):
+            idna.encode(parsed.hostname)
+        return not re.search(r"[\[\]]", parsed.path + parsed.query)
+    except (ValueError, idna.IDNAError):
+        return False
+
+
+def authorization_response(server, grant, user):
+    response = server.create_authorization_response(grant_user=user, grant=grant)
+    uri = grant.request.payload.redirect_uri
+    if response.status_code == 302 and "?" in uri:
+        # Authlib re-encodes existing fields on both approval and denial. Keep
+        # only its appended parameters, attached to the original URI verbatim.
+        original = urlsplit(uri).query
+        encoded = add_params_to_qs(original, [])
+        query = urlsplit(response.headers["Location"]).query
+        params = query.removeprefix(encoded + "&" if encoded else "")
+        response.headers["Location"] = uri + ("&" if original else "") + params
+    return response
 
 
 def revoke_connection(connection):
@@ -258,22 +293,7 @@ def create_app(overrides=None):
                 loopback = LOOPBACK_CALLBACK.fullmatch(uri)
                 if loopback and 1 <= int(loopback[1]) <= 65535:
                     continue
-            try:
-                parsed = urlsplit(uri)
-            except ValueError:
-                return jsonify(error="invalid_redirect_uri"), 400
-            chatgpt_callback = (
-                parsed.scheme == "https" and parsed.netloc == "chatgpt.com"
-                and not parsed.fragment and (
-                    parsed.path == "/connector_platform_oauth_redirect"
-                    or parsed.path.startswith("/connector/oauth/")
-                )
-            )
-            claude_callback = uri in {
-                "https://claude.ai/api/mcp/auth_callback",
-                "https://claude.com/api/mcp/auth_callback",
-            }
-            if not (chatgpt_callback or claude_callback):
+            if not valid_https_callback(uri):
                 return jsonify(error="invalid_redirect_uri"), 400
         if method not in CodeGrant.TOKEN_ENDPOINT_AUTH_METHODS:
             return jsonify(error="invalid_client_metadata"), 400
@@ -293,7 +313,8 @@ def create_app(overrides=None):
             return jsonify(error="temporarily_unavailable"), 503
         secret = secrets.token_urlsafe(32) if method != "none" else ""
         info = dict(
-            client_name=str(data.get("client_name", "ChatGPT"))[:100], redirect_uris=redirects,
+            client_name=str(data.get("client_name") or "").strip()[:100] or "Unnamed client",
+            redirect_uris=redirects,
             grant_types=["authorization_code", "refresh_token"], response_types=["code"],
             scope=" ".join(scopes), token_endpoint_auth_method=method,
         )
@@ -319,6 +340,8 @@ def create_app(overrides=None):
         if (request.args.get("code_challenge_method") != "S256"
                 or not re.fullmatch(r"[A-Za-z0-9_-]{43}", request.args.get("code_challenge", ""))):
             return jsonify(error="invalid_request", error_description="S256 PKCE is required."), 400
+        if not request.args.get("redirect_uri"):
+            return jsonify(error="invalid_request"), 400
         try:
             grant = server.get_consent_grant(end_user=None)
         except OAuth2Error as error:
@@ -334,8 +357,10 @@ def create_app(overrides=None):
                 nonce = secrets.token_urlsafe(32)
                 session["consent"] = dict(nonce=nonce, query=query_hash, username=username, at=time.time())
                 session.permanent = True
+                callback = urlsplit(grant.request.payload.redirect_uri)
                 return render_template(
-                    "consent.html", client_name=grant.request.client.client_name,
+                    "consent.html", client_name=grant.request.client.client_name or "Unnamed client",
+                    destination=f"{callback.scheme}://{callback.netloc}",
                     username=username, nonce=nonce,
                 )
             pending = session.pop("consent", {})
@@ -344,7 +369,7 @@ def create_app(overrides=None):
                     or not hmac.compare_digest(pending.get("nonce", ""), request.form.get("csrf", ""))):
                 return jsonify(error="invalid_request", error_description="Consent expired. Restart connection."), 400
             if request.form.get("decision") != "allow":
-                return server.create_authorization_response(grant_user=None, grant=grant)
+                return authorization_response(server, grant, None)
             connection_id = secrets.token_urlsafe(24)
             api_token, token_uuid = upstream.create_token(
                 browser, username, "ChatGPT MCP " + connection_id
@@ -359,7 +384,7 @@ def create_app(overrides=None):
         db.session.add(connection)
         db.session.commit()
         g.connection_id = connection_id
-        response = server.create_authorization_response(grant_user=db.session.get(User, username), grant=grant)
+        response = authorization_response(server, grant, db.session.get(User, username))
         if response.status_code != 302 or "code=" not in response.headers.get("Location", ""):
             revoke_connection(connection)
         return response
