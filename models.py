@@ -63,6 +63,14 @@ class Token(db.Model, OAuth2TokenMixin):
     connection_id = db.Column(db.String(64), nullable=False)
 
 
+class GrantRouting(db.Model):
+    connection_id = db.Column(db.String(64), primary_key=True)
+    tag = db.Column(db.String(32), nullable=False)
+    local_names = db.Column(db.JSON(none_as_null=True))
+    expires_at = db.Column(db.Integer, nullable=False)
+
+
+# Legacy tables are retained only for expiry and rollback compatibility.
 class McpSession(db.Model):
     id = db.Column(db.String(255), primary_key=True)
     connection_id = db.Column(db.String(64), nullable=False)

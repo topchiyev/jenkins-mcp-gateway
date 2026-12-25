@@ -1,6 +1,5 @@
-"""Jenkins-backed OAuth authorization server and transparent MCP gateway."""
+"""Jenkins-backed OAuth authorization server and stateless MCP gateway."""
 import hmac
-import json
 import os
 import re
 import secrets
@@ -9,7 +8,6 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import idna
-import requests
 from authlib.common.urls import add_params_to_qs
 from authlib.integrations.flask_oauth2 import AuthorizationServer
 from authlib.oauth2.rfc6749 import InvalidGrantError, OAuth2Error
@@ -18,16 +16,15 @@ from authlib.oauth2.rfc7009 import RevocationEndpoint
 from authlib.oauth2.rfc7636 import CodeChallenge
 from cryptography.fernet import Fernet
 from flask import (
-    Flask, Response, current_app, g, jsonify, redirect, render_template,
-    request, session, stream_with_context,
+    Flask, current_app, g, jsonify, redirect, render_template, request, session,
 )
 from sqlalchemy import event, update
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from jenkins import Jenkins, JenkinsError
 import job_tools
-import mcp_tools
-from models import Client, Code, ConfigTransfer, Connection, JobAction, McpSession, Token, ToolSession, User, db, digest
+import mcp_gateway
+from models import Client, Code, ConfigTransfer, Connection, GrantRouting, JobAction, McpSession, Token, ToolSession, User, db, digest
 
 
 PREFIX = "/mcp-oauth"
@@ -412,111 +409,7 @@ def create_app(overrides=None):
 
     @app.route(PREFIX + "/mcp", methods=["GET", "POST", "DELETE"])
     def mcp():
-        header = request.headers.get("Authorization", "")
-        if not header.startswith("Bearer "):
-            return challenge()
-        credential = Token.query.filter_by(access_token=digest(header[7:])).first()
-        if credential is None or credential.is_revoked() or credential.is_expired():
-            return challenge("invalid_token")
-        connection = db.session.get(Connection, credential.connection_id)
-        if not connection or not connection.is_active() or "mcp" not in credential.scope.split():
-            return challenge("invalid_token")
-        session_id = request.headers.get("Mcp-Session-Id")
-        if session_id:
-            bound = db.session.get(McpSession, session_id)
-            if not bound or bound.connection_id != connection.id or bound.expires_at < time.time():
-                return jsonify(error="invalid_mcp_session"), 403
-        allowed = ["Accept", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version", "Last-Event-ID"]
-        headers = {name: request.headers[name] for name in allowed if name in request.headers}
-        api_token = app.extensions["cipher"].decrypt(connection.encrypted_token.encode()).decode()
-        body = request.get_data()
-        message = mcp_tools.request_message(request.method, body)
-        method = message.get("method")
-        params = message.get("params")
-        if method == "tools/call" and isinstance(params, dict):
-            tool = params.get("name")
-            if isinstance(tool, str) and any(desc["name"] == tool for desc in job_tools.TOOLS):
-                catalog = db.session.get(ToolSession, mcp_tools.session_key(connection.id, session_id))
-                if catalog and tool in catalog.owned_tools:
-                    reply = {"jsonrpc": "2.0", "id": message["id"]}
-                    try:
-                        result = job_tools.call_tool(connection, api_token, tool, params.get("arguments", {}))
-                    except JenkinsError as error:
-                        reply["result"] = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
-                    else:
-                        protocol = request.headers.get("MCP-Protocol-Version", "")
-                        if (result.get("status") == "approval_required" and catalog.allows_url
-                                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", protocol) and protocol >= "2025-11-25"):
-                            reply["error"] = {"code": -32042, "message": "Human approval is required.", "data": {
-                                "elicitations": [{"mode": "url", "message": "Review and approve this Jenkins job action.",
-                                                  "elicitationId": result["action"], "url": result["approvalUrl"]}],
-                                "action": result["action"],
-                            }}
-                        else:
-                            reply["result"] = {"structuredContent": result,
-                                               "content": [{"type": "text", "text": json.dumps(result)}]}
-                            if result.get("status") in {"failed", "uncertain"}:
-                                reply["result"]["isError"] = True
-                    return Response(mcp_tools.reply(reply), mimetype="application/json")
-        upstream = app.extensions["jenkins"]
-        try:
-            response = upstream.proxy(connection.username, api_token, request.method, headers, body)
-        except requests.RequestException:
-            return jsonify(error="jenkins_unavailable"), 502
-        if response.status_code == 401:
-            response.close()
-            revoke_connection(connection)
-            return challenge("invalid_token")
-        new_id = response.headers.get("Mcp-Session-Id")
-        if new_id and response.status_code < 400:
-            existing = db.session.get(McpSession, new_id)
-            if existing and existing.connection_id != connection.id:
-                response.close()
-                return jsonify(error="invalid_mcp_session"), 403
-            if not existing:
-                db.session.add(McpSession(id=new_id, connection_id=connection.id, expires_at=connection.expires_at))
-                db.session.commit()
-        effective_session = new_id or session_id
-        if method == "initialize" and effective_session and response.status_code == 200:
-            mcp_tools.save_session(connection, effective_session, allows_url=mcp_tools.allows_url_elicitation(message))
-        if (method == "tools/list" and response.status_code == 200
-                and (params is None or isinstance(params, dict) and params.get("cursor") is None)):
-            def next_page(cursor):
-                page_headers = dict(headers)
-                if effective_session:
-                    page_headers["Mcp-Session-Id"] = effective_session
-                payload = {**message, "params": {**(params or {}), "cursor": cursor}}
-                page = upstream.proxy(connection.username, api_token, "POST", page_headers, mcp_tools.reply(payload))
-                if page.headers.get("Mcp-Session-Id") not in (None, effective_session):
-                    page.close()
-                    raise ValueError("Jenkins returned an unexpected MCP session.")
-                return page
-
-            try:
-                catalog, owned = mcp_tools.merge_catalog(response, message, next_page, job_tools.TOOLS)
-            except (ValueError, RecursionError, requests.RequestException):
-                mcp_tools.save_session(connection, effective_session, owned_tools=[])
-                return jsonify(jsonrpc="2.0", id=message["id"],
-                               error={"code": -32603, "message": "Jenkins tool discovery failed."})
-            mcp_tools.save_session(connection, effective_session, owned_tools=owned)
-            output = Response(mcp_tools.reply(catalog.message, catalog.content_type), mimetype=catalog.content_type)
-            if new_id:
-                output.headers["Mcp-Session-Id"] = new_id
-            return output
-        if request.method == "DELETE" and session_id and response.status_code < 400:
-            db.session.delete(db.session.get(McpSession, session_id))
-            ToolSession.query.filter_by(key=mcp_tools.session_key(connection.id, session_id)).delete()
-            db.session.commit()
-        excluded = {"connection", "transfer-encoding", "content-length", "content-encoding", "set-cookie", "keep-alive", "upgrade", "authorization"}
-        output_headers = {key: value for key, value in response.headers.items() if key.lower() not in excluded}
-
-        def chunks():
-            try:
-                yield from response.iter_content(chunk_size=8192)
-            finally:
-                response.close()
-
-        return Response(stream_with_context(chunks()), status=response.status_code, headers=output_headers)
+        return mcp_gateway.handle(origin, challenge, revoke_connection)
 
     @app.cli.command("cleanup")
     def cleanup():
@@ -529,6 +422,7 @@ def create_app(overrides=None):
             revoke_connection(db.session.get(Connection, code.connection_id))
             code.consumed = True
         now = int(time.time())
+        GrantRouting.query.filter(GrantRouting.expires_at < now).delete()
         McpSession.query.filter(McpSession.expires_at < now).delete()
         ToolSession.query.filter(ToolSession.expires_at < now).delete()
         JobAction.query.filter(JobAction.expires_at < now, (

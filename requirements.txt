@@ -13,6 +13,7 @@ itsdangerous==2.2.0
 Jinja2==3.1.6
 joserfc==1.8.0
 MarkupSafe==3.0.4
+mcp==1.30.0
 packaging==26.3
 pycparser==3.12
 requests==2.34.2

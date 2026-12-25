@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import re
 import sys
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
+import requests
 from cryptography.fernet import Fernet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,14 +32,32 @@ VERIFIER = "v" * 50
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).decode().rstrip("=")
 
 
+PRIVATE_VERSION = "2025-06-18"
+ACCEPT = "application/json, text/event-stream"
+GET_JOBS = {"name": "getJobs", "inputSchema": {"type": "object", "properties": {"folder": {"type": "string"}}}}
+CALL_RESULT = {"content": [{"type": "text", "text": "fixture jobs"}],
+               "structuredContent": {"upstream": True}, "isError": False}
+
+
 class UpstreamResponse:
-    def __init__(self, status=200, headers=None):
+    def __init__(self, status=200, headers=None, message=None, stream=False):
         self.status_code = status
-        self.headers = headers or {"Content-Type": "application/json", "Mcp-Session-Id": "upstream-session"}
+        self.headers = requests.structures.CaseInsensitiveDict(headers or {})
+        self.headers.setdefault("Content-Type", "text/event-stream" if stream else "application/json")
+        self.message = message
+        self.stream = stream
         self.closed = False
 
     def iter_content(self, chunk_size):
-        yield b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+        if self.message is None:
+            return
+        data = json.dumps(self.message).encode()
+        if self.stream:
+            middle = data.index(b",", data.index(b'"id"')) + 1
+            yield b": heartbeat\r\ndata: " + data[:middle] + b"\r\n"
+            yield b"data: " + data[middle:] + b"\r\n\r\n"
+            raise AssertionError("gateway read past the SSE catalog response")
+        yield data
 
     def close(self):
         self.closed = True
@@ -49,8 +69,11 @@ class FakeJenkins:
         self.created = []
         self.revoked = []
         self.forwarded = []
-        self.status = 200
-        self.response_headers = None
+        self.catalog = {None: ([GET_JOBS], None)}
+        self.responses = []
+        self.sessions = []
+        self.sse_pages = set()
+        self.failure = None
 
     @contextmanager
     def browser_session(self, cookie):
@@ -69,7 +92,48 @@ class FakeJenkins:
 
     def proxy(self, username, token, method, headers, body):
         self.forwarded.append((username, token, method, headers, body))
-        return UpstreamResponse(self.status, self.response_headers)
+        msg = json.loads(body) if body else {}
+        rpc = msg.get("method")
+        reply = {"jsonrpc": "2.0", "id": msg.get("id")}
+        if method == "DELETE":
+            response = UpstreamResponse(204)
+        elif rpc == "initialize":
+            self.sessions.append(f"private-session-{len(self.sessions)}")
+            reply["result"] = {"protocolVersion": PRIVATE_VERSION, "capabilities": {"tools": {}},
+                               "serverInfo": {"name": "fixture", "version": "1"}}
+            response = UpstreamResponse(headers={"Mcp-Session-Id": self.sessions[-1]}, message=reply)
+        elif rpc == "notifications/initialized":
+            response = UpstreamResponse(202)
+        elif rpc == "tools/list":
+            page = msg.get("params", {}).get("cursor")
+            tools, cursor = self.catalog[page]
+            reply["result"] = {"tools": tools}
+            if cursor:
+                reply["result"]["nextCursor"] = cursor
+            if page and self.failure == "timeout":
+                raise requests.Timeout("fixture timeout")
+            if page and self.failure == "mismatch":
+                reply["id"] = "wrong-id"
+            response = UpstreamResponse(message=reply, stream=page in self.sse_pages)
+        else:
+            assert rpc == "tools/call"
+            if self.failure == "lost":
+                raise requests.Timeout("fixture lost reply")
+            if self.failure == "challenge":
+                reply.update(method="elicitation/create", params={"message": "private-prompt", "requestedSchema": {"type": "object"}})
+            else:
+                reply["result"] = CALL_RESULT
+            response = UpstreamResponse(self.failure if isinstance(self.failure, int) else 200, message=reply)
+        self.responses.append(response)
+        return response
+
+    @property
+    def messages(self):
+        return [json.loads(body) if body else {"method": method} for _, _, method, _, body in self.forwarded]
+
+    @property
+    def methods(self):
+        return [message["method"] for message in self.messages]
 
 
 def test_health_reports_gateway_version_without_jenkins(environment):
@@ -163,7 +227,26 @@ def connect(client):
 
 def mcp(client, token, **headers):
     return call(client, "post", "/mcp-oauth/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                headers={"Authorization": "Bearer " + token, **headers})
+                headers={"Authorization": "Bearer " + token, "Accept": ACCEPT, **headers})
+
+
+def rpc(client, token, method, params=None, *, request_id=1, version="2025-11-25"):
+    body = {"jsonrpc": "2.0", "method": method}
+    if request_id is not None:
+        body["id"] = request_id
+    if params is not None:
+        body["params"] = params
+    headers = {"Authorization": "Bearer " + token, "Accept": ACCEPT}
+    if method != "initialize":
+        headers["MCP-Protocol-Version"] = version
+    response = call(client, "post", "/mcp-oauth/mcp", json=body, headers=headers)
+    assert "Mcp-Session-Id" not in response.headers
+    return response
+
+
+def initialize(client, token, caps, version="2025-11-25"):
+    return rpc(client, token, "initialize", {"protocolVersion": version, "capabilities": caps,
+               "clientInfo": {"name": "fixture-client", "version": "1"}}, request_id="init-id")
 
 
 def test_discovery_and_anonymous_challenge(environment):
@@ -362,7 +445,8 @@ def test_loopback_oauth_flow(environment, callback):
     assert mcp(client, granted.json["access_token"]).status_code == 401
     assert mcp(client, refreshed.json["access_token"]).status_code == 200
     assert len(upstream.created) == 1
-    assert [call[:2] for call in upstream.forwarded] == [("alice", "fixture-upstream-token-1")] * 2
+    assert upstream.methods == ["initialize", "notifications/initialized", "tools/list", "DELETE"] * 2
+    assert {request[:2] for request in upstream.forwarded} == {("alice", "fixture-upstream-token-1")}
 
 
 def test_login_redirect_uses_existing_jenkins(environment):
@@ -502,18 +586,105 @@ def test_revocation_and_expiry(environment):
     assert mcp(client, tokens["access_token"]).status_code == 401
 
 
-def test_mcp_sessions_isolated_and_jenkins_permissions_preserved(environment):
+@pytest.mark.parametrize("version", ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
+def test_local_lifecycle_without_jenkins(environment, version):
+    app, client, upstream, _ = environment
+    token = connect(client)[1]["access_token"]
+    app.extensions["jenkins"] = None
+    response = initialize(client, token, {}, version)
+    assert response.status_code == 200 and response.mimetype == "application/json"
+    assert response.json["id"] == "init-id"
+    result = response.json["result"]
+    assert result["protocolVersion"] == version
+    assert set(result["capabilities"]) == {"tools"}
+    assert result["serverInfo"]["name"] not in ("", "fixture")
+    notified = rpc(client, token, "notifications/initialized", request_id=None, version=version)
+    assert notified.status_code == 202 and not notified.data
+    for identifier in (0, "001"):
+        ping = rpc(client, token, "ping", request_id=identifier, version=version)
+        assert ping.json == {"jsonrpc": "2.0", "id": identifier, "result": {}}
+    assert not upstream.forwarded
+
+
+def test_local_rejections(environment):
     _, client, upstream, _ = environment
-    _, first = connect(client)
-    assert mcp(client, first["access_token"]).status_code == 200
-    _, second = connect(client)
-    assert mcp(client, second["access_token"], **{"Mcp-Session-Id": "upstream-session"}).status_code == 403
-    assert mcp(client, first["access_token"], **{"Mcp-Session-Id": "upstream-session"}).status_code == 200
-    upstream.status = 403
-    assert mcp(client, first["access_token"]).status_code == 403
-    upstream.status = 401
-    assert mcp(client, first["access_token"]).status_code == 401
-    assert len(upstream.revoked) == 1
+    token = connect(client)[1]["access_token"]
+    path = "/mcp-oauth/mcp"
+    headers = {"Authorization": "Bearer " + token, "Accept": ACCEPT}
+    for verb in ("get", "delete"):
+        assert call(client, verb, path, headers=headers).status_code == 405
+    # Flask rejects foreign hostnames before MCP admission checks the origin and port.
+    for header, status in [({"Origin": "https://bad.example"}, 403), ({"Host": "bad.example"}, 400),
+                           ({"Host": "jenkins.example.com:8443"}, 403),
+                           ({"MCP-Protocol-Version": "2099-12-01"}, 400), ({"Accept": "text/plain"}, 406)]:
+        assert mcp(client, token, **header).status_code == status
+    payload = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+    insecure = client.post(path, base_url=ORIGIN.replace("https:", "http:"), headers=headers,
+                           data=payload, content_type="application/json")
+    assert 400 <= insecure.status_code < 500
+    for body, media, status in [(b"{", "application/json", 400), (b"[" + payload + b"]", "application/json", 400),
+                                (payload, "text/plain", 415)]:
+        assert call(client, "post", path, data=body, content_type=media, headers=headers).status_code == status
+    cursor = rpc(client, token, "tools/list", {"cursor": "not-issued"})
+    assert cursor.json["error"]["code"] == -32602
+    unknown = rpc(client, token, "unknown/method")
+    assert unknown.json["error"]["code"] == -32601
+    assert not upstream.forwarded
+
+
+def test_tool_error_is_not_logged_as_success(environment, monkeypatch, caplog):
+    _, client, _, _ = environment
+    token = connect(client)[1]["access_token"]
+    monkeypatch.setitem(CALL_RESULT, "isError", True)
+    response = rpc(client, token, "tools/call", {"name": "getJobs", "arguments": {}})
+    assert response.json["result"]["isError"] is True
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.name == "gateway.mcp"]
+    assert events[-1]["stage"] == "result" and events[-1]["outcome"] == "failure"
+
+
+def test_direct_call_private_wire_contract(environment):
+    _, client, upstream, _ = environment
+    token = connect(client)[1]["access_token"]
+    params = {"name": "getJobs", "arguments": {"folder": "fixture"}}
+    response = rpc(client, token, "tools/call", params, request_id="client-id")
+    assert response.json == {"jsonrpc": "2.0", "id": "client-id", "result": CALL_RESULT}
+    assert upstream.methods == ["initialize", "notifications/initialized", "tools/list", "tools/call", "DELETE"]
+    init, initialized, listing, invocation, _ = upstream.messages
+    assert init["params"]["protocolVersion"] == PRIVATE_VERSION
+    assert "id" not in initialized
+    assert not listing.get("params", {}).get("cursor")
+    assert invocation["params"] == params
+    for index, (user, secret, verb, raw, body) in enumerate(upstream.forwarded):
+        assert (user, secret) == ("alice", "fixture-upstream-token-1")
+        assert token not in str(raw) and token not in str(body)
+        headers = requests.structures.CaseInsensitiveDict(raw)
+        assert verb == ("DELETE" if index == 4 else "POST")
+        if verb == "POST":
+            assert headers["Accept"] == ACCEPT
+            assert headers["Content-Type"] == "application/json"
+        assert headers.get("Mcp-Session-Id") == (upstream.sessions[0] if index else None)
+        if index:
+            assert headers["MCP-Protocol-Version"] == PRIVATE_VERSION
+    assert all(r.closed for r in upstream.responses)
+    for access in (token, connect(client)[1]["access_token"]):
+        assert mcp(client, access, **{"Mcp-Session-Id": upstream.sessions[0]}).status_code == 400
+    assert len(upstream.forwarded) == 5
+
+
+@pytest.mark.parametrize("failure", [401, 403, "lost", "challenge"])
+def test_upstream_failure_has_no_retry_or_interactive_relay(environment, failure):
+    _, client, upstream, _ = environment
+    token = connect(client)[1]["access_token"]
+    upstream.failure = failure
+    response = rpc(client, token, "tools/call", {"name": "getJobs", "arguments": {}})
+    assert b"private-prompt" not in response.data and b"fixture lost reply" not in response.data
+    assert response.status_code >= 400 or "error" in response.json or response.json["result"]["isError"]
+    assert upstream.methods == ["initialize", "notifications/initialized", "tools/list", "tools/call", "DELETE"]
+    if failure == 401:
+        assert len(upstream.revoked) == 1
+        assert mcp(client, token).status_code == 401
+    else:
+        assert not upstream.revoked
 
 
 def test_state_persists_across_app_restart(environment):
@@ -568,5 +739,6 @@ def test_missing_bearer_and_wrong_session_do_not_reach_jenkins(environment):
     _, client, upstream, _ = environment
     assert mcp(client, "invalid").status_code == 401
     _, tokens = connect(client)
-    assert mcp(client, tokens["access_token"], **{"Mcp-Session-Id": "unbound"}).status_code == 403
+    assert mcp(client, "invalid", **{"Mcp-Session-Id": "unbound"}).status_code == 401
+    assert mcp(client, tokens["access_token"], **{"Mcp-Session-Id": "unbound"}).status_code == 400
     assert upstream.forwarded == []

@@ -2,6 +2,17 @@
 
 Jenkins MCP Gateway follows [Semantic Versioning](https://semver.org/). The [VERSION](VERSION) file identifies the gateway release, not the Jenkins controller or MCP plugin version.
 
+## 2.0.0 (unreleased)
+
+### Breaking changes
+
+- The gateway now serves stateless Streamable HTTP with JSON responses using the official Python MCP SDK. It no longer proxies client sessions to Jenkins. After upgrading, reconnect and rediscover tools instead of reusing a 1.x session ID.
+
+### Changed
+
+- The gateway handles MCP initialization locally and keeps Jenkins sessions private to each request.
+- Structured diagnostics correlate discovery, tool calls and cleanup without logging request bodies or credentials.
+
 ## 1.1.0
 
 ### Changed

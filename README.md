@@ -1,6 +1,6 @@
 # Jenkins MCP Gateway
 
-[![Version](https://img.shields.io/badge/version-v1.1.0-blue)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.0.0-blue)](CHANGELOG.md)
 
 Connect ChatGPT, Claude, Pi, or another compatible MCP client to Jenkins without pasting a Jenkins password or API token into the client. The gateway adds OAuth to the Jenkins MCP Server plugin and provides tools for managing individual jobs.
 
@@ -34,6 +34,16 @@ pi mcp list
 ```
 
 Listing tools checks discovery without running a job. Clients using this flow need Streamable HTTP, DCR and S256 PKCE.
+
+### Stateless MCP and upgrades
+
+The public server uses the official Python MCP SDK 1.30.0 (protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`). Send one JSON message per authenticated HTTPS POST with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Include the negotiated `MCP-Protocol-Version` after initialization. The gateway returns JSON, accepts initialized notifications with an empty 202, and advertises tools only. Initialize and ping do not contact Jenkins. There is no public stream or session: authenticated GET and DELETE return 405.
+
+After an upgrade, discard old `Mcp-Session-Id` headers, reconnect and refresh tools. Existing OAuth grants can still be used. Each list or call opens a separate private Jenkins conversation. If a page fails, no partial catalog is published and the requested tool is not invoked. If ownership of a gateway tool name changes, review the plugin changes and authorize a fresh grant. Never blindly retry a mutation after a lost reply.
+
+### Diagnosing discovery
+
+Inspect the service journal for structured `gateway.mcp` events. Follow `grant` across verified requests and `operation` through each request, including private cleanup. These random tags are not credentials. Check `stage`, `side`, `status`, `framing`, `version`, `latency_ms` and `category`. A successful negotiation does not prove discovery succeeded: look for `discovery` with `published` greater than zero, then check `result`. INFO shows milestones, DEBUG adds page counts, WARNING indicates expected failures and ERROR indicates internal faults. Keep raw HTTP and SDK logging disabled.
 
 Register an HTTPS callback such as `https://client.example:8443/oauth/return?tenant=a`. Only public clients may use HTTP, and only on `127.0.0.1` or `[::1]` with an explicit port and `/callback`. Use the exact registered URI for authorization and token exchange. For `invalid_redirect_uri`, check the [callback requirements](docs/installation.md#oauth-callbacks).
 

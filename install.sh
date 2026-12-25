@@ -54,7 +54,7 @@ id jenkins-mcp-oauth >/dev/null 2>&1 || useradd --system --home-dir /var/lib/jen
 install -d -m 0755 "$app_dir" "$app_dir/templates"
 install -d -m 0700 /etc/jenkins-mcp-oauth
 install -d -m 0700 -o jenkins-mcp-oauth -g jenkins-mcp-oauth /var/lib/jenkins-mcp-oauth
-for file in VERSION gateway.py models.py jenkins.py job_tools.py mcp_tools.py requirements.txt; do
+for file in VERSION gateway.py models.py jenkins.py job_tools.py mcp_tools.py mcp_server.py mcp_gateway.py requirements.txt; do
     install -m 0644 "$source_dir/$file" "$app_dir/$file"
 done
 install -m 0644 "$source_dir"/templates/*.html "$app_dir/templates/"

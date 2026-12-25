@@ -16,7 +16,7 @@ The gateway uses the connected user's Jenkins permissions, not a shared administ
 
 ## Approve a change
 
-Every gateway-owned mutation requires the requesting user to sign in to Jenkins in a browser and approve the exact request. Clients that negotiate MCP URL elicitation see an approval prompt; other clients receive an `approvalUrl`. Approval does not itself mutate the job. After approval, call the same tool with only `{ "action": "<returned action ID>" }`. An action cannot execute twice. If the result is `uncertain`, check the job before submitting a new action. Deletion additionally requires typing the full job path on the approval page.
+Every gateway-owned mutation requires the requesting user to sign in to Jenkins in a browser and approve the exact request. Stateless calls receive an `approvalUrl`. An earlier initialize request cannot prove URL elicitation support for the current caller. Approval does not itself mutate the job. After approval, call the same tool with only `{ "action": "<returned action ID>" }`. An action cannot execute twice. If the result is `uncertain`, check the job before submitting a new action. Deletion additionally requires typing the full job path on the approval page.
 
 ## Create a Freestyle job
 

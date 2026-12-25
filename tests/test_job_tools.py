@@ -1,70 +1,29 @@
 import base64
 import hashlib
-import json
 import re
 from urllib.parse import urlsplit
 
 import pytest
 
-from test_gateway import ORIGIN, FakeJenkins, UpstreamResponse, call, connect, environment, mcp
+from test_gateway import GET_JOBS, ORIGIN, FakeJenkins, call, connect, environment, initialize, mcp, rpc
 from gateway import create_app
 from jenkins import JenkinsError, JobOutcomeUnknown
-from job_tools import CHUNK_BYTES, CREATE
-from models import ConfigTransfer, Connection, JobAction, ToolSession, db
+from job_tools import CHUNK_BYTES, CREATE, TOOLS
+from models import ConfigTransfer, Connection, JobAction, db
 
 JOB = "folder/sample"
-SESSION = "fixture-jobs-session"
 NATIVE_XML = b"<flow-definition><definition><unknown.plugin>" + b"x" * (CHUNK_BYTES + 301) + b"</unknown.plugin></definition></flow-definition>"
-
-
-class JobResponse(UpstreamResponse):
-    def __init__(self, message, headers, stream=False):
-        super().__init__(headers=headers)
-        self.message = message
-        self.stream = stream
-
-    def iter_content(self, chunk_size):
-        data = json.dumps(self.message).encode()
-        if self.stream:
-            middle = data.index(b",", data.index(b'"id"')) + 1
-            yield b": heartbeat\r\ndata: " + data[:middle] + b"\r\n"
-            yield b"data: " + data[middle:] + b"\r\n\r\n"
-            raise AssertionError("gateway read past the SSE catalog response")
-        else:
-            yield data
 
 
 class FakeJobs(FakeJenkins):
     def __init__(self):
         super().__init__()
-        self.session_id = SESSION
         self.xml = NATIVE_XML
         self.edits = []
-        self.catalog = {None: ([{"name": "getJobs"}], None)}
-        self.responses = []
-        self.sse = False
         self.has_configure = True
         self.uncertain = False
         self.collisions = set()
         self.folders = {"target"}
-
-    def proxy(self, username, token, method, headers, body):
-        self.forwarded.append((username, token, method, headers, body))
-        msg = json.loads(body) if body else {}
-        params = msg.get("params", {})
-        if msg.get("method") == "tools/list":
-            tools, cursor = self.catalog[params.get("cursor")]
-            result = {"tools": tools}
-            if cursor:
-                result["nextCursor"] = cursor
-        else:
-            result = {"upstream": True}
-        stream = self.sse and msg.get("method") == "tools/list"
-        headers = {"Content-Type": "text/event-stream" if stream else "application/json",
-                   "Mcp-Session-Id": self.session_id}
-        response = JobResponse({"jsonrpc": "2.0", "id": msg.get("id"), "result": result}, headers, stream)
-        self.responses.append(response)
-        return response
 
     def verify_full_job_config_access(self, username, token, job):
         if not self.has_configure or username != "alice" or job != JOB:
@@ -106,39 +65,28 @@ class FakeJobs(FakeJenkins):
         self.xml = xml
 
 
-def rpc(client, token, method, params=None, session_id=SESSION):
-    body = {"jsonrpc": "2.0", "method": method, "id": 1}
-    if params is not None:
-        body["params"] = params
-    headers = {"Authorization": "Bearer " + token, "Accept": "application/json, text/event-stream",
-               "MCP-Protocol-Version": "2025-11-25"}
-    if session_id:
-        headers["Mcp-Session-Id"] = session_id
-    return call(client, "post", "/mcp-oauth/mcp", json=body, headers=headers)
+def run_tool(client, token, name, args):
+    return rpc(client, token, "tools/call", {"name": name, "arguments": args}).json
 
 
-def run_tool(client, token, name, args, session_id=SESSION):
-    return rpc(client, token, "tools/call", {"name": name, "arguments": args}, session_id).json
-
-
-def data(client, token, name, args, session_id=SESSION):
-    response = run_tool(client, token, name, args, session_id)
+def data(client, token, name, args):
+    response = run_tool(client, token, name, args)
     return response["result"]["structuredContent"]
 
 
-def assert_tool_error(client, token, name, args, fragment, session_id=SESSION):
-    result = run_tool(client, token, name, args, session_id)["result"]
+def assert_tool_error(client, token, name, args, fragment):
+    result = run_tool(client, token, name, args)["result"]
     assert result["isError"]
     assert fragment in result["content"][0]["text"]
 
 
-def linked(client, jenkins, *, elicitation=False, session_id=SESSION):
-    _, tokens = connect(client)
-    jenkins.session_id = session_id
-    token = tokens["access_token"]
+def linked(client, jenkins, *, elicitation=False):
+    token = connect(client)[1]["access_token"]
+    before = len(jenkins.forwarded)
     caps = {"elicitation": {"url": {}}} if elicitation else {}
-    assert rpc(client, token, "initialize", {"capabilities": caps}, session_id=None).status_code == 200
-    assert rpc(client, token, "tools/list", session_id=session_id).status_code == 200
+    assert initialize(client, token, caps).status_code == 200
+    assert len(jenkins.forwarded) == before
+    assert "result" in rpc(client, token, "tools/list").json
     return token
 
 
@@ -175,60 +123,65 @@ def upload(client, token, handle, xml, tool="setJobConfig"):
 
 
 @pytest.mark.parametrize("sse", [False, True])
-def test_paginated_discovery_preserves_upstream_collision_and_session(linked_jobs, sse):
-    _, client, jenkins, token = linked_jobs
-    jenkins.catalog = {None: ([{"name": "getJobs"}], "two"),
-                       "two": ([{"name": "enableJob", "description": "upstream"}], None)}
-    jenkins.sse = sse
-    response = rpc(client, token, "tools/list")
-    assert response.headers["Mcp-Session-Id"] == SESSION
+def test_paginated_discovery_preserves_upstream_collision(environment, sse):
+    app, client, _, _ = environment
+    jenkins = app.extensions["jenkins"] = FakeJobs()
+    token = connect(client)[1]["access_token"]
+    collision = {"name": "enableJob", "description": "upstream", "inputSchema": {"type": "object"}}
+    jenkins.catalog = {None: ([GET_JOBS], "two"),
+                       "two": ([dict(GET_JOBS, description="ignored"), collision], None)}
     if sse:
-        assert response.mimetype == "text/event-stream"
-        message = json.loads(response.get_data().split(b"data: ", 1)[1])
-    else:
-        message = response.json
-    result = message["result"]
+        jenkins.sse_pages.add("two")
+    response = rpc(client, token, "tools/list")
+    assert response.mimetype == "application/json"
+    result = response.json["result"]
     assert "nextCursor" not in result
-    names = [t["name"] for t in result["tools"]]
-    assert len(names) == len(set(names)) == 9
-    assert {"getJobs", "setJobConfig", "deleteJob"} <= set(names)
-    assert all(page.closed for page in jenkins.responses[-2:])
-    assert json.loads(jenkins.forwarded[-1][-1])["params"]["cursor"] == "two"
-    assert run_tool(client, token, "enableJob", {"job": JOB})["result"]["upstream"]
-    assert run_tool(client, token, "getJobs", {})["result"]["upstream"]
-    assert not jenkins.edits
-    assert rpc(client, "not-an-oauth-token", "tools/list").status_code == 401
-    _, other = connect(client)
-    assert rpc(client, other["access_token"], "tools/list").status_code == 403
-
-
-def test_unmergeable_catalog_leaves_native_pages_available(linked_jobs):
-    _, client, jenkins, token = linked_jobs
-    jenkins.catalog = {None: ([{"name": "getJobs"}], "loop"),
-                       "loop": ([{"name": "getBuild"}], "loop")}
-    first = rpc(client, token, "tools/list").json["result"]
-    assert first == {"tools": [{"name": "getJobs"}], "nextCursor": "loop"}
-    second = rpc(client, token, "tools/list", {"cursor": "loop"}).json["result"]
-    assert second["tools"] == [{"name": "getBuild"}]
-    assert run_tool(client, token, "enableJob", {"job": JOB})["result"]["upstream"]
+    expected = {tool["name"]: tool for tool in [*TOOLS, GET_JOBS, collision]}
+    assert len(result["tools"]) == len(expected) == 9
+    assert {tool["name"]: tool for tool in result["tools"]} == expected
+    assert jenkins.messages[-2]["params"]["cursor"] == "two"
+    assert data(client, token, "enableJob", {"job": JOB})["upstream"]
+    assert data(client, token, "getJobs", {})["upstream"]
+    assert data(client, token, "disableJob", {"job": JOB})["status"] == "approval_required"
+    assert [m["params"]["name"] for m in jenkins.messages if m["method"] == "tools/call"] == ["enableJob", "getJobs"]
+    assert jenkins.methods.count("tools/list") == 8
+    assert all(page.closed for page in jenkins.responses)
     assert not jenkins.edits
 
 
-def test_empty_creation_with_elicitation(environment):
+@pytest.mark.parametrize("failure", ["loop", "overflow", "mismatch", "timeout", "drift"])
+def test_catalog_failure_never_uses_stale_routes(linked_jobs, failure):
+    app, client, jenkins, token = linked_jobs
+    late = dict(GET_JOBS, name="enableJob" if failure == "drift" else "getBuild")
+    if failure == "overflow":
+        late["description"] = "x" * (512 * 1024)
+    jenkins.failure = failure
+    jenkins.catalog = {None: ([GET_JOBS], "two"), "two": ([late], "two" if failure == "loop" else None)}
+    assert "error" in rpc(client, token, "tools/list").json
+    for name in ("enableJob", "getJobs"):
+        reply = run_tool(client, token, name, {"job": JOB} if name == "enableJob" else {})
+        assert "error" in reply or reply["result"]["isError"]
+    assert "tools/call" not in jenkins.methods
+    assert jenkins.methods.count("DELETE") == 4
+    assert not jenkins.edits
+    with app.app_context():
+        assert JobAction.query.count() == 0
+
+
+def test_empty_creation_uses_browser_despite_earlier_url_support(environment):
     app, client, _, _ = environment
     jenkins = FakeJobs()
-    jenkins.catalog = {None: ([{"name": "createPipeline"}], None)}
+    jenkins.catalog = {None: ([dict(GET_JOBS, name="createPipeline")], None)}
     app.extensions["jenkins"] = jenkins
     token = linked(client, jenkins, elicitation=True)
     tools = rpc(client, token, "tools/list").json["result"]["tools"]
     assert {CREATE, "createPipeline"} <= {tool["name"] for tool in tools}
-    assert run_tool(client, token, "createPipeline", {})["result"]["upstream"]
-    prompt = run_tool(client, token, CREATE, {"job": "new"})["error"]["data"]["elicitations"][0]
-    assert prompt["mode"] == "url"
-    page, response = approval(client, {"approvalUrl": prompt["url"]})
+    assert data(client, token, "createPipeline", {})["upstream"]
+    pending = data(client, token, CREATE, {"job": "new"})
+    page, response = approval(client, pending)
     assert b"no build steps or triggers" in page.data and response.status_code == 200
     assert not jenkins.edits
-    result = data(client, token, CREATE, {"action": prompt["elicitationId"]})
+    result = data(client, token, CREATE, {"action": pending["action"]})
     assert result == {"status": "succeeded", "job": "new"}
     assert jenkins.edits == [("alice", "fixture-upstream-token-1", CREATE, "new", b"<project/>")]
 
@@ -286,8 +239,8 @@ def test_creation_transfer_limits_and_isolation(linked_jobs):
     _, replacement = setup_upload(client, token, xml)
     assert_tool_error(client, token, CREATE, {"transfer": replacement}, "not found")
     assert_tool_error(client, token, "setJobConfig", {"transfer": handle}, "not found")
-    second = linked(client, jenkins, session_id="other-session")
-    assert_tool_error(client, second, CREATE, {"transfer": handle}, "not found", "other-session")
+    second = linked(client, jenkins)
+    assert_tool_error(client, second, CREATE, {"transfer": handle}, "not found")
     with app.app_context():
         transfer = ConfigTransfer.query.filter_by(kind="create").one()
         assert xml not in transfer.payload
@@ -339,10 +292,9 @@ def test_config_permission_transfer_integrity_and_isolation(linked_jobs):
     original, handle = setup_upload(client, token, xml)
     assert_tool_error(client, token, "setJobConfig", {"transfer": handle, "offset": 0,
                       "dataBase64": base64.b64encode(xml.replace(b"flow", b"fake")).decode()}, "checksum")
-    second = linked(client, jenkins, session_id="other-session")
-    assert_tool_error(client, second, "getJobConfig", {"transfer": original["transfer"], "offset": 0},
-                      "not found", "other-session")
-    assert_tool_error(client, second, "setJobConfig", {"transfer": handle}, "not found", "other-session")
+    second = linked(client, jenkins)
+    assert_tool_error(client, second, "getJobConfig", {"transfer": original["transfer"], "offset": 0}, "not found")
+    assert_tool_error(client, second, "setJobConfig", {"transfer": handle}, "not found")
     jenkins.has_configure = False
     assert_tool_error(client, token, "getJobConfig", {"transfer": original["transfer"], "offset": 0}, "Job/Configure")
     assert_tool_error(client, token, "getJobConfig", {"job": JOB}, "Job/Configure")
@@ -426,21 +378,46 @@ def test_reject_folders_rename_collisions_and_missing_move_destination(linked_jo
     assert not jenkins.edits
 
 
-def test_url_elicitation_and_expired_approval(environment):
+def test_cross_worker_handles_are_grant_bound(environment):
+    app, client, _, settings = environment
+    jenkins = app.extensions["jenkins"] = FakeJobs()
+    first = linked(client, jenkins)
+    handle = data(client, first, "getJobConfig", {"job": JOB})["transfer"]
+    pending = data(client, first, "disableJob", {"job": JOB})
+    resume = {"action": pending["action"]}
+    for value in (handle, pending["action"]):
+        reply = run_tool(client, first, "getJobs", {"nested": ["prefix" + value + "suffix"]})
+        assert "error" in reply
+    worker = create_app(settings)
+    worker.extensions["jenkins"] = jenkins
+    remote = worker.test_client()
+    try:
+        for user in ("alice", "bob"):
+            jenkins.username = user
+            other = linked(remote, jenkins)
+            assert_tool_error(remote, other, "getJobConfig", {"transfer": handle, "offset": 0}, "not found")
+            assert_tool_error(remote, other, "disableJob", resume, "not found")
+        jenkins.username = "alice"
+        assert data(remote, first, "disableJob", resume)["status"] == "pending"
+        assert "tools/call" not in jenkins.methods and not jenkins.edits
+    finally:
+        with worker.app_context():
+            db.session.remove()
+            db.engine.dispose()
+
+
+def test_earlier_url_support_does_not_bypass_browser_or_expiry(environment):
     app, client, _, _ = environment
     jenkins = FakeJobs()
     app.extensions["jenkins"] = jenkins
     token = linked(client, jenkins, elicitation=True)
-    reply = run_tool(client, token, "disableJob", {"job": JOB})
-    assert reply["error"]["code"] == -32042
-    elicitation = reply["error"]["data"]["elicitations"][0]
-    assert elicitation["mode"] == "url" and elicitation["url"].startswith(ORIGIN + "/mcp-oauth/job-approval/")
-    assert elicitation["elicitationId"] == reply["error"]["data"]["action"]
+    pending = data(client, token, "disableJob", {"job": JOB})
+    assert pending["approvalUrl"].startswith(ORIGIN + "/mcp-oauth/job-approval/")
     with app.app_context():
         JobAction.query.update({"expires_at": 1})
         db.session.commit()
-    assert call(client, "get", urlsplit(elicitation["url"]).path).status_code == 404
-    assert_tool_error(client, token, "disableJob", {"action": elicitation["elicitationId"]}, "expired")
+    assert call(client, "get", urlsplit(pending["approvalUrl"]).path).status_code == 404
+    assert_tool_error(client, token, "disableJob", {"action": pending["action"]}, "expired")
     assert not jenkins.edits
 
 
@@ -453,8 +430,8 @@ def test_creation_approval_races_and_replay(linked_jobs, event):
     assert approval(client, pending, decision=decision)[1].status_code == 200
     assert_tool_error(client, token, CREATE, {**action, "job": "other"}, "job alone")
     assert_tool_error(client, token, "disableJob", action, "not found")
-    other = linked(client, jenkins, session_id="second")
-    assert_tool_error(client, other, CREATE, action, "not found", "second")
+    other = linked(client, jenkins)
+    assert_tool_error(client, other, CREATE, action, "not found")
     if event == "expired":
         with app.app_context():
             JobAction.query.update({"expires_at": 1})
@@ -506,19 +483,19 @@ def test_same_job_waits_while_another_action_executes(linked_jobs):
     assert len(jenkins.edits) == 1
 
 
-def test_existing_grant_and_session_survive_job_tool_schema_upgrade(environment):
+def test_existing_grant_survives_job_tool_schema_upgrade(environment):
     old_app, client, upstream, settings = environment
     _, tokens = connect(client)
     token = tokens["access_token"]
     assert mcp(client, token).status_code == 200
     with old_app.app_context():
-        for model in (ToolSession, ConfigTransfer, JobAction):
+        for model in (ConfigTransfer, JobAction):
             model.__table__.drop(db.engine)
         db.session.remove()
         db.engine.dispose()
     new_app = create_app(settings)
     new_app.extensions["jenkins"] = upstream
-    listed = mcp(new_app.test_client(), token, **{"Mcp-Session-Id": "upstream-session"})
+    listed = mcp(new_app.test_client(), token)
     assert listed.status_code == 200
     assert "deleteJob" in {tool["name"] for tool in listed.json["result"]["tools"]}
     assert upstream.forwarded[-1][:2] == ("alice", "fixture-upstream-token-1")

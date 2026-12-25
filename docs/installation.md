@@ -51,7 +51,7 @@ curl -fsS "$origin/.well-known/oauth-protected-resource/mcp-oauth/mcp"
 curl -i "$origin/mcp-oauth/mcp"
 ```
 
-The health check needs no credentials. It should return HTTP 200 with the gateway version, for example `{"status":"ok","version":"1.1.0"}`. Compare it with [VERSION](../VERSION) in the release you installed. The gateway reads this file at startup; the check does not contact Jenkins or verify upstream connectivity.
+The health check needs no credentials. It should return HTTP 200 with the gateway version, for example `{"status":"ok","version":"2.0.0"}`. Compare it with [VERSION](../VERSION) in the release you installed. The gateway reads this file at startup; the check does not contact Jenkins or verify upstream connectivity.
 
 Both metadata endpoints should return JSON for your HTTPS origin. The final unauthenticated request should return `401` with a `WWW-Authenticate: Bearer resource_metadata=...` challenge. Check that the Jenkins UI still works, then [connect a client](../README.md#connect-a-client) and refresh tool discovery. A successful discovery check does not require creating a job or starting a build.
 
